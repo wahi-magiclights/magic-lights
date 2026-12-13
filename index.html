@@ -64,26 +64,31 @@ function update(list,now,dt){
   hands=hs;
   for(let i=0;i<2;i++){
     const h=hs[i],s=state[i];
-    if(!h){ if(s.orb){s.orb.held=false;s.orb.life=.4} state[i]={};continue}
+    if(!h){ if((s.lost=(s.lost||0)+dt)>.45){if(s.orb){s.orb.held=false;s.orb.life=1.5}state[i]={}}continue}
+    s.lost=0;
     s.pos=h.palm;
     const was=s.pinching;
-    s.pinching=was?h.ratio<.55:(h.ratio<.3&&h.ext>0||h.ratio<.25&&h.ext>1);
+    s.apart=was&&h.ratio>.65?(s.apart||0)+dt:0;
+    s.pinching=was?s.apart<.12:h.ratio<.4&&(h.ext>0||h.ratio<.25);
     const pt=h.pinch;
-    s.trail=(s.trail||[]).concat({x:pt.x,y:pt.y,t:now}).filter(q=>now-q.t<130);
+    s.trail=(s.trail||[]).concat({x:pt.x,y:pt.y,t:now}).filter(q=>now-q.t<220);
     if(s.pinching&&!was){
       const other=state[1-i].orb;
-      const sw=palette?.items.find(o=>dist(o,pt)<48);
+      const sw=palette?.items.find(o=>dist(o,pt)<60);
       const lamp=lamps.find(l=>l.on&&dist(l,pt)<70);
       if(other&&dist(other,pt)<other.r+90){s.stretch=true}
       else if(sw){s.orb=newOrb(pt,sw.color);palette=null;tone(700,1100,.12)}
-      else if(lamp){s.orb=newOrb(pt,lamp.color);setLamp(lamp,null)}
+      else if(lamp){s.orb=newOrb(pt,lamp.color);s.orb.from=lamp;setLamp(lamp,null)}
     }
-    if(s.orb&&s.pinching){s.orb.x=pt.x;s.orb.y=pt.y}
+    if(s.orb&&s.pinching){const o=s.orb;o.x=pt.x;o.y=pt.y;
+      if(o.from&&dist(o.from,o)>130)o.from=null;
+      const hit=!state[1-i].stretch&&lamps.find(l=>l!==o.from&&dist(l,o)<75);
+      if(hit){setLamp(hit,o.color);orbs=orbs.filter(q=>q!==o);s.orb=null}}
     if(!s.pinching){
       if(s.orb){const o=s.orb,a=s.trail[0],t=Math.max((now-a.t)/1000,.016);o.vx=(pt.x-a.x)/t;o.vy=(pt.y-a.y)/t;o.held=false;
-        const near=lamps.find(l=>dist(l,o)<80);
+        const near=lamps.find(l=>dist(l,o)<120);
         if(near)o.target=near;
-        else if(Math.hypot(o.vx,o.vy)>350){ // aim assist: lamp closest to the throw direction
+        else if(Math.hypot(o.vx,o.vy)>200){ // aim assist: lamp closest to the throw direction
           const ang=l=>{const d=(Math.atan2(l.y-o.y,l.x-o.x)-Math.atan2(o.vy,o.vx));return Math.abs(Math.atan2(Math.sin(d),Math.cos(d)))};
           const l=[...lamps].sort((a,b)=>ang(a)-ang(b))[0];if(l&&ang(l)<.9)o.target=l;tone(900,300)}
         if(!o.target)o.life=2.5;
@@ -106,9 +111,9 @@ function update(list,now,dt){
   }
   if(palette){
     const h=hs[palette.hand],busy=state.some(s=>s.pinching);
-    if(h&&h.ext>=3&&!busy){const k=Math.min(1,(now-palette.t)/300),R=Math.max(h.size*1.5,120)*k;
+    if(h&&h.ext>=3&&!busy&&now-palette.t<500){const k=Math.min(1,(now-palette.t)/300),R=Math.max(h.size*1.5,120)*k;
       palette.items=COLORS.map((color,n)=>{const b=Math.PI+(n/7)*Math.PI;return{color,x:Math.min(W-24,Math.max(24,h.palm.x+Math.cos(b)*R*1.15)),y:Math.max(60,h.palm.y-40+Math.sin(b)*R)}});palette.seen=now}
-    else if(now-(palette.seen||palette.t)>2500)palette=null;
+    else if(now-palette.t>5000&&!busy)palette=null;
   }
   if(hole){const h=hs[hole.hand];if(h&&h.ext===0){hole.x=h.palm.x;hole.y=h.palm.y;hole.t+=dt}else hole=null}
 }
