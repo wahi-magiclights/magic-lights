@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Magic Lights</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font:15px system-ui;color:#fff;touch-action:none;-webkit-user-select:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+#hud{position:fixed;left:0;right:0;top:env(safe-area-inset-top);text-align:center;padding:10px;text-shadow:0 1px 4px #000;pointer-events:none}
+#bar{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom));display:flex;gap:10px;justify-content:center}
+button{font:600 15px system-ui;color:#fff;background:#000a;border:1px solid #fff6;border-radius:99px;padding:12px 18px}
+</style></head><body>
+<video id="v" playsinline muted></video><canvas id="c"></canvas>
+<div id="hud">Magic Lights</div>
+<div id="bar"><button id="go">Start camera</button><button id="flip" hidden>Flip camera</button><button id="reset" hidden>Re-place lamps</button></div>
+<script type="module">
+const $=id=>document.getElementById(id),v=$('v'),c=$('c'),g=c.getContext('2d');
+const COLORS=['#ffffff','#ff2e88','#9b4dff','#2e7bff','#22e06b','#ffd21f','#ff8a1f','#ff2b2b'];
+let W,H,detector,facing='environment',lamps=[],orbs=[],parts=[],hands=[],state=[{},{}],palette=null,hole=null,flood=null,audio,last=0;
+function size(){const d=Math.min(devicePixelRatio,2);W=innerWidth;H=innerHeight;c.width=W*d;c.height=H*d;g.setTransform(d,0,0,d,0,0)}
+addEventListener('resize',size);size();
+const say=t=>$('hud').textContent=t;
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function tone(f,to,d=.25){if(!audio)return;const o=audio.createOscillator(),a=audio.createGain(),t=audio.currentTime;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+d);a.gain.setValueAtTime(.12,t);a.gain.exponentialRampToValueAtTime(.001,t+d);o.connect(a).connect(audio.destination);o.start(t);o.stop(t+d)}
+function burst(x,y,col,n=30){for(let i=0;i<n;i++){const a=Math.random()*7,s=60+Math.random()*260;parts.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,col})}}
+function setLamp(l,col){l.on=!!col;if(col){l.color=col;burst(l.x,l.y,col);tone(330,990)}else tone(500,80,.4);
+  /* the real bulb bridge plugs in here later */ }
+
+async function camera(){
+  v.srcObject?.getTracks().forEach(t=>t.stop());
+  v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280}},audio:false});
+  v.style.transform=c.dataset.m=facing==='user'?'scaleX(-1)':'';await v.play();
+}
+$('go').onclick=async()=>{
+  try{
+    audio=new (window.AudioContext||window.webkitAudioContext)();
+    say('Starting…');await camera();
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FilesetResolver,HandLandmarker}=await import(base+'/vision_bundle.mjs');
+    detector=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base+'/wasm'),
+      {baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},numHands:2,runningMode:'VIDEO'});
+    $('go').hidden=true;$('flip').hidden=$('reset').hidden=false;hint();requestAnimationFrame(loop);
+  }catch(e){say('Could not start: '+e.message)}
+};
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';camera().catch(e=>say(e.message))};
+$('reset').onclick=()=>{lamps=[];orbs=[];palette=hole=flood=null;hint()};
+c.addEventListener('pointerdown',e=>{if(detector&&lamps.length<2){lamps.push({x:e.clientX,y:e.clientY,on:false,color:'#fff'});tone(600,900,.1);hint()}});
+function hint(){say(lamps.length<2?'Tap where lamp '+(lamps.length+1)+' is':'Open hand: colours · Pinch: grab, throw, pull · Two pinches: stretch · Fist: black hole')}
+
+// landmarks -> screen, matching object-fit:cover
+function toScreen(p){const vw=v.videoWidth||W,vh=v.videoHeight||H,s=Math.max(W/vw,H/vh);let x=(W-vw*s)/2+p.x*vw*s;const y=(H-vh*s)/2+p.y*vh*s;if(facing==='user')x=W-x;return{x,y}}
+function read(lm){
+  const p=lm.map(toScreen),size=dist(p[0],p[9])||1;
+  const ext=[8,12,16,20].filter(i=>dist(p[i],p[0])>dist(p[i-2],p[0])*1.15).length;
+  const pinch={x:(p[4].x+p[8].x)/2,y:(p[4].y+p[8].y)/2};
+  const ratio=dist(p[4],p[8])/size;
+  return{p,size,ext,ratio,pinch,palm:p[9]};
+}
+function update(list,now,dt){
+  // keep each hand in the same slot between frames
+  const hs=list.map(read);
+  if(hs.length===2&&state[0].pos&&dist(hs[1].palm,state[0].pos)<dist(hs[0].palm,state[0].pos))hs.reverse();
+  if(hs.length===1&&state[1].pos&&(!state[0].pos||dist(hs[0].palm,state[1].pos)<dist(hs[0].palm,state[0].pos)))hs.unshift(null);
+  hands=hs;
+  for(let i=0;i<2;i++){
+    const h=hs[i],s=state[i];
+    if(!h){ if(s.orb){s.orb.held=false;s.orb.life=.4} state[i]={};continue}
+    s.pos=h.palm;
+    const was=s.pinching;
+    s.pinching=was?h.ratio<.55:(h.ratio<.3&&h.ext>0||h.ratio<.25&&h.ext>1);
+    const pt=h.pinch;
+    s.trail=(s.trail||[]).concat({x:pt.x,y:pt.y,t:now}).filter(q=>now-q.t<130);
+    if(s.pinching&&!was){
+      const other=state[1-i].orb;
+      const sw=palette?.items.find(o=>dist(o,pt)<48);
+      const lamp=lamps.find(l=>l.on&&dist(l,pt)<70);
+      if(other&&dist(other,pt)<other.r+90){s.stretch=true}
+      else if(sw){s.orb=newOrb(pt,sw.color);palette=null;tone(700,1100,.12)}
+      else if(lamp){s.orb=newOrb(pt,lamp.color);setLamp(lamp,null)}
+    }
+    if(s.orb&&s.pinching){s.orb.x=pt.x;s.orb.y=pt.y}
+    if(!s.pinching){
+      if(s.orb){const o=s.orb,a=s.trail[0],t=Math.max((now-a.t)/1000,.016);o.vx=(pt.x-a.x)/t;o.vy=(pt.y-a.y)/t;o.held=false;
+        const near=lamps.find(l=>dist(l,o)<80);
+        if(near)o.target=near;
+        else if(Math.hypot(o.vx,o.vy)>350){ // aim assist: lamp closest to the throw direction
+          const ang=l=>{const d=(Math.atan2(l.y-o.y,l.x-o.x)-Math.atan2(o.vy,o.vx));return Math.abs(Math.atan2(Math.sin(d),Math.cos(d)))};
+          const l=[...lamps].sort((a,b)=>ang(a)-ang(b))[0];if(l&&ang(l)<.9)o.target=l;tone(900,300)}
+        if(!o.target)o.life=2.5;
+        s.orb=null}
+      s.stretch=false;
+    }
+    // open hand held still-ish -> palette
+    s.open=h.ext===4&&h.ratio>.7&&!s.orb&&!state[1-i].orb?(s.open||0)+dt:0;
+    if(s.open>.5&&!palette&&!hole){palette={hand:i,items:[],t:now};tone(400,1200,.35)}
+    // fist held -> black hole
+    s.fist=h.ext===0&&h.ratio>.3&&!s.orb?(s.fist||0)+dt:0;
+    if(s.fist>.7&&!hole){hole={x:h.palm.x,y:h.palm.y,hand:i,t:0};palette=null;tone(200,40,1.2);for(const l of lamps)if(l.on){for(let k=0;k<40;k++)parts.push({x:l.x,y:l.y,vx:0,vy:0,life:1.4,col:l.color,suck:true});setLamp(l,null)}orbs=[]}
+  }
+  // stretch: second hand pulls a held orb bigger
+  for(let i=0;i<2;i++)if(state[i].stretch){
+    const o=state[1-i].orb,h=hs[i];
+    if(!o){state[i].stretch=false;continue}
+    const d=dist(h.pinch,o);o.r=Math.max(22,d*.45);
+    if(d>Math.min(W,H)*.75){flood={color:o.color,a:1};for(const l of lamps)setLamp(l,o.color);orbs=orbs.filter(q=>q!==o);state[1-i].orb=null;state[i].stretch=false}
+  }
+  if(palette){
+    const h=hs[palette.hand],busy=state.some(s=>s.pinching);
+    if(h&&h.ext>=3&&!busy){const k=Math.min(1,(now-palette.t)/300),R=Math.max(h.size*1.5,120)*k;
+      palette.items=COLORS.map((color,n)=>{const b=Math.PI+(n/7)*Math.PI;return{color,x:Math.min(W-24,Math.max(24,h.palm.x+Math.cos(b)*R*1.15)),y:Math.max(60,h.palm.y-40+Math.sin(b)*R)}});palette.seen=now}
+    else if(now-(palette.seen||palette.t)>2500)palette=null;
+  }
+  if(hole){const h=hs[hole.hand];if(h&&h.ext===0){hole.x=h.palm.x;hole.y=h.palm.y;hole.t+=dt}else hole=null}
+}
+function newOrb(p,color){const o={x:p.x,y:p.y,vx:0,vy:0,r:22,color,held:true,life:9};orbs.push(o);return o}
+
+function glow(x,y,r,col,a=1){const gr=g.createRadialGradient(x,y,0,x,y,r);gr.addColorStop(0,'#fff');gr.addColorStop(.25,col);gr.addColorStop(1,col+'00');g.globalAlpha=a;g.fillStyle=gr;g.beginPath();g.arc(x,y,r,0,7);g.fill();g.globalAlpha=1}
+function draw(now,dt){
+  g.clearRect(0,0,W,H);
+  if(lamps.length===2&&!lamps.some(l=>l.on)){g.fillStyle='#0006';g.fillRect(0,0,W,H)}
+  g.globalCompositeOperation='lighter';
+  lamps.forEach((l,i)=>{if(l.on){glow(l.x,l.y,190,l.color,.55);glow(l.x,l.y,55,l.color)}g.strokeStyle='#fff8';g.lineWidth=2;g.beginPath();g.arc(l.x,l.y,16,0,7);g.stroke()});
+  if(flood){g.globalAlpha=flood.a*.6;g.fillStyle=flood.color;g.fillRect(0,0,W,H);g.globalAlpha=1;flood.a-=dt;if(flood.a<=0)flood=null}
+  if(palette)for(const o of palette.items)glow(o.x,o.y,30+Math.sin(now/150+o.x)*3,o.color);
+  for(const o of orbs){
+    if(!o.held){
+      if(o.target){const dx=o.target.x-o.x,dy=o.target.y-o.y,d=Math.hypot(dx,dy)||1;o.vx+=(dx/d*1500-o.vx)*Math.min(1,dt*7);o.vy+=(dy/d*1500-o.vy)*Math.min(1,dt*7);
+        if(d<Math.max(30,Math.hypot(o.vx,o.vy)*dt)){setLamp(o.target,o.color);o.life=0}}
+      else{o.vx*=1-dt*2;o.vy*=1-dt*2;o.life-=dt}
+      o.x+=o.vx*dt;o.y+=o.vy*dt;
+    }
+    glow(o.x,o.y,o.r*2,o.color);
+    parts.push({x:o.x+(Math.random()-.5)*o.r,y:o.y+(Math.random()-.5)*o.r,vx:0,vy:20,life:.5,col:o.color});
+  }
+  orbs=orbs.filter(o=>o.held||o.life>0);
+  for(const p of parts){
+    if(p.suck&&hole){const dx=hole.x-p.x,dy=hole.y-p.y,d=Math.hypot(dx,dy)||1;p.vx+=(dx/d*900-dy/d*350-p.vx)*dt*3+(Math.random()-.5)*80;p.vy+=(dy/d*900+dx/d*350-p.vy)*dt*3+(Math.random()-.5)*80;if(d<25)p.life=0}
+    p.x+=p.vx*dt;p.y+=p.vy*dt;p.life-=dt;if(p.life>0)glow(p.x,p.y,6,p.col,Math.min(1,p.life))}
+  parts=parts.filter(p=>p.life>0).slice(-600);
+  for(const h of hands)if(h)for(const i of[4,8])glow(h.p[i].x,h.p[i].y,9,'#66e0ff',.8);
+  g.globalCompositeOperation='source-over';
+  if(hole){const r=Math.min(60,20+hole.t*60);g.strokeStyle='#a66bff';g.lineWidth=5;g.shadowBlur=30;g.shadowColor='#a66bff';g.fillStyle='#000';g.beginPath();g.arc(hole.x,hole.y,r,0,7);g.fill();g.stroke();g.shadowBlur=0}
+}
+function loop(now){
+  const dt=Math.min(.05,(now-last)/1000||.016);last=now;
+  if(v.readyState>=2&&lamps.length===2)update(detector.detectForVideo(v,now).landmarks,now,dt);
+  draw(now,dt);requestAnimationFrame(loop);
+}
+</script></body></html>
